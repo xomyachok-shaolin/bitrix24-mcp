@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "bitrix24-tasks": {
+      "command": "/home/minaevas/projects/b24/.venv/bin/python",
+      "args": [
+        "/home/minaevas/projects/b24/server.py"
+      ]
+    }
+  }
+}
