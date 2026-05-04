@@ -10,6 +10,30 @@ import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 
+class BitrixError(RuntimeError):
+    """Structured Bitrix24 API error.
+
+    Attributes:
+        code: Error code from Bitrix (e.g. 'ACCESS_DENIED', 'ERROR_CORE').
+        description: Human-readable description (error_description).
+        status: HTTP status if available.
+    """
+
+    def __init__(
+        self,
+        code: str,
+        description: str = "",
+        status: Optional[int] = None,
+    ):
+        self.code = code
+        self.description = description
+        self.status = status
+        msg = f"{code}: {description}" if description else code
+        if status is not None:
+            msg = f"[{status}] {msg}"
+        super().__init__(msg)
+
+
 def _err(msg: str) -> None:
     print(msg, file=sys.stderr)
 
@@ -93,7 +117,10 @@ def _http_call_json(
 
     # Bitrix24 style: {"result":..., "error":..., "error_description":...}
     if "error" in parsed and parsed["error"]:
-        raise RuntimeError(f"Bitrix error: {parsed.get('error')}: {parsed.get('error_description')}")
+        raise BitrixError(
+            code=str(parsed.get("error") or ""),
+            description=str(parsed.get("error_description") or ""),
+        )
 
     return parsed
 
@@ -223,6 +250,47 @@ def _update_task(base: str, task_id: str, fields: Dict[str, Any]) -> Dict[str, A
     if isinstance(result, (str, int, bool)):
         return {"result": result}
     raise RuntimeError(f"Unexpected tasks.task.update response: {result}")
+
+
+def _task_action(base: str, action: str, task_id: str, **extra: Any) -> Dict[str, Any]:
+    """Call a tasks.task.<action> endpoint that takes taskId (and optionally extras).
+
+    Used for lifecycle endpoints: complete, renew, defer, start, pause, delegate, etc.
+    Returns the parsed result dict (Bitrix sometimes returns the updated task,
+    sometimes just `true`).
+    """
+    url = f"{base}/tasks.task.{action}.json"
+    payload: Dict[str, Any] = {"taskId": task_id}
+    payload.update(extra)
+    parsed = _http_call_json(url, payload)
+    result = parsed.get("result")
+    if isinstance(result, dict):
+        return result
+    return {"result": result}
+
+
+def _complete_task(base: str, task_id: str) -> Dict[str, Any]:
+    return _task_action(base, "complete", task_id)
+
+
+def _renew_task(base: str, task_id: str) -> Dict[str, Any]:
+    return _task_action(base, "renew", task_id)
+
+
+def _defer_task(base: str, task_id: str) -> Dict[str, Any]:
+    return _task_action(base, "defer", task_id)
+
+
+def _start_task(base: str, task_id: str) -> Dict[str, Any]:
+    return _task_action(base, "start", task_id)
+
+
+def _pause_task(base: str, task_id: str) -> Dict[str, Any]:
+    return _task_action(base, "pause", task_id)
+
+
+def _delegate_task(base: str, task_id: str, user_id: str) -> Dict[str, Any]:
+    return _task_action(base, "delegate", task_id, userId=user_id)
 
 
 def _find_workgroup_id_by_name(base: str, name: str) -> Optional[str]:

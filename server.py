@@ -1,23 +1,38 @@
 #!/usr/bin/env python3
 """Bitrix24 Task Management MCP Server.
 
-Exposes Bitrix24 task operations as MCP tools for use with
-Claude Code, Claude Desktop, or any MCP-compatible client.
+Exposes Bitrix24 task operations as MCP tools for use with Claude Code,
+Claude Desktop, or any MCP-compatible client.
 
 Requires: B24_WEBHOOK_BASE environment variable (or .env file).
+
+Design notes:
+    - All tools return dict / list, NOT JSON strings. FastMCP serializes
+      structured content automatically; double-encoding (`return json.dumps(...)`)
+      makes clients parse twice.
+    - update_task accepts a `dict` of fields (not a JSON string).
+    - Lifecycle actions (complete/renew/defer/start/pause/delegate) are
+      separate tools backed by tasks.task.<action> endpoints, which work
+      even when generic tasks.task.update would be rejected (e.g. closed task).
+    - find_tasks supports multi-field filters and the Bitrix REST operator
+      syntax: %TITLE (LIKE), !STATUS (NOT EQUAL), <DEADLINE / >DEADLINE, etc.
 """
 from __future__ import annotations
 
-import json
 import os
 import sys
-from typing import Any, Dict, List, Optional
+from enum import IntEnum
+from typing import Any, Dict, List, Optional, Union
 
 from mcp.server.fastmcp import FastMCP
 
 # -- Import existing Bitrix24 helpers ----------------------------------------
 from b24_tasks import (
+    BitrixError,
+    _complete_task,
     _create_task,
+    _defer_task,
+    _delegate_task,
     _find_user_id_by_full_name,
     _find_workgroup_id_by_name,
     _get_any_field,
@@ -26,6 +41,9 @@ from b24_tasks import (
     _iter_tasks,
     _load_dotenv_if_present,
     _normalize_base,
+    _pause_task,
+    _renew_task,
+    _start_task,
     _update_task,
 )
 from export_task_bundle import (
@@ -60,6 +78,28 @@ mcp = FastMCP("bitrix24-tasks")
 DATE_FIELDS = ["DEADLINE", "START_DATE_PLAN", "END_DATE_PLAN"]
 
 
+class TaskStatus(IntEnum):
+    """Bitrix24 task status codes (REAL_STATUS / STATUS field).
+
+    From Bitrix REST docs:
+        1 = NEW (новая, только что создана)
+        2 = PENDING (ждёт выполнения, назначена)
+        3 = IN_PROGRESS (выполняется)
+        4 = SUPPOSEDLY_COMPLETED (ждёт контроля постановщика)
+        5 = COMPLETED (завершена)
+        6 = DEFERRED (отложена)
+        7 = DECLINED (отклонена)
+    """
+
+    NEW = 1
+    PENDING = 2
+    IN_PROGRESS = 3
+    SUPPOSEDLY_COMPLETED = 4
+    COMPLETED = 5
+    DEFERRED = 6
+    DECLINED = 7
+
+
 def _require_base() -> str:
     if not _BASE:
         raise RuntimeError(
@@ -69,18 +109,34 @@ def _require_base() -> str:
     return _BASE
 
 
-# -- MCP Tools ---------------------------------------------------------------
+def _err_dict(exc: BaseException) -> Dict[str, Any]:
+    """Convert a BitrixError (or generic exception) into a structured dict."""
+    if isinstance(exc, BitrixError):
+        return {
+            "error": {
+                "code": exc.code,
+                "description": exc.description,
+                "status": exc.status,
+            }
+        }
+    return {"error": {"code": "UNEXPECTED", "description": str(exc)}}
+
+
+# -- Profile -----------------------------------------------------------------
 
 
 @mcp.tool()
-def get_profile() -> str:
-    """Get the current Bitrix24 user profile (ID) associated with the webhook.
+def get_profile() -> Dict[str, Any]:
+    """Get the current Bitrix24 user ID associated with the webhook.
 
-    Use this to discover your own user ID for filtering tasks.
+    Useful for filter_field=RESPONSIBLE_ID/CREATED_BY without specifying value.
     """
     base = _require_base()
     user_id = _get_profile_id(base)
-    return json.dumps({"user_id": user_id}, ensure_ascii=False)
+    return {"user_id": user_id}
+
+
+# -- Task listing & search ---------------------------------------------------
 
 
 @mcp.tool()
@@ -91,25 +147,28 @@ def list_tasks(
     order_field: str = "ID",
     order_direction: str = "desc",
     limit: int = 50,
-) -> str:
-    """List Bitrix24 tasks with filtering and field selection.
+) -> List[Dict[str, Any]]:
+    """List Bitrix24 tasks with single-field filtering.
 
     Args:
         filter_field: Field to filter by (e.g. RESPONSIBLE_ID, CREATED_BY,
-                      GROUP_ID, STATUS, PARENT_ID).
+                      GROUP_ID, STATUS, PARENT_ID). Supports operator prefixes:
+                      `%TITLE` (LIKE), `!STATUS` (NOT EQUAL), `<DEADLINE`, etc.
         filter_value: Value for the filter. If empty and filter_field is
                       RESPONSIBLE_ID or CREATED_BY, auto-detects current user.
-        fields: Comma-separated fields to retrieve. Common: ID, TITLE, STATUS,
-                PRIORITY, DEADLINE, RESPONSIBLE_ID, CREATED_BY, GROUP_ID,
-                PARENT_ID, DESCRIPTION, START_DATE_PLAN, END_DATE_PLAN.
+        fields: Comma-separated fields to retrieve.
         order_field: Field to sort by (default: ID).
         order_direction: 'asc' or 'desc' (default: desc).
         limit: Max tasks to return (default: 50, max: 500).
+
+    For multi-field filters use find_tasks instead.
     """
     base = _require_base()
 
     if not filter_value.strip():
-        if filter_field.upper() in ("RESPONSIBLE_ID", "CREATED_BY"):
+        # Strip operator prefix to check the base field
+        bare_field = filter_field.lstrip("!%<>=").upper()
+        if bare_field in ("RESPONSIBLE_ID", "CREATED_BY"):
             filter_value = _get_profile_id(base)
         else:
             raise ValueError(
@@ -117,7 +176,7 @@ def list_tasks(
             )
 
     select = [f.strip() for f in fields.split(",") if f.strip()]
-    filter_ = {filter_field.upper(): filter_value}
+    filter_ = {filter_field: filter_value}
     order = {order_field.upper(): order_direction.lower()}
 
     tasks: List[Dict[str, Any]] = []
@@ -125,20 +184,116 @@ def list_tasks(
         tasks.append(t)
         if len(tasks) >= min(limit, 500):
             break
-
-    return json.dumps(tasks, ensure_ascii=False, indent=2)
+    return tasks
 
 
 @mcp.tool()
-def get_task(task_id: str) -> str:
-    """Get full details of a single Bitrix24 task by its ID.
+def find_tasks(
+    title_contains: str = "",
+    status_in: str = "",
+    status_not_in: str = "",
+    created_by: str = "",
+    responsible_id: str = "",
+    group_id: str = "",
+    parent_id: str = "",
+    deadline_after: str = "",
+    deadline_before: str = "",
+    extra_filter: Optional[Dict[str, Any]] = None,
+    fields: str = "ID,TITLE,STATUS,DEADLINE,RESPONSIBLE_ID,CREATED_BY,GROUP_ID,PARENT_ID",
+    order_field: str = "ID",
+    order_direction: str = "desc",
+    limit: int = 50,
+) -> List[Dict[str, Any]]:
+    """Find tasks by multiple criteria. Combines simple filters into one
+    Bitrix24 REST call.
 
     Args:
-        task_id: The numeric task ID (e.g. '781', '1289').
+        title_contains: Substring search in TITLE (translates to %TITLE).
+        status_in: Comma-separated status codes to include
+                   (e.g. "2,3" = PENDING + IN_PROGRESS). See TaskStatus enum.
+        status_not_in: Comma-separated status codes to exclude
+                       (e.g. "5" excludes COMPLETED).
+        created_by: User ID; "me" auto-resolves to current profile.
+        responsible_id: User ID; "me" auto-resolves to current profile.
+        group_id: Workgroup (project) ID.
+        parent_id: Parent task ID — list direct children of a task.
+        deadline_after: ISO date; tasks with DEADLINE >= this value.
+        deadline_before: ISO date; tasks with DEADLINE <= this value.
+        extra_filter: Optional dict of additional filter keys (Bitrix operator
+                      syntax allowed: `!FIELD`, `<FIELD`, `>=FIELD`, `%FIELD`).
+        fields: Comma-separated select fields.
+        order_field, order_direction, limit: As in list_tasks.
+
+    Status reference:
+        1=NEW, 2=PENDING, 3=IN_PROGRESS, 4=SUPPOSEDLY_COMPLETED,
+        5=COMPLETED, 6=DEFERRED, 7=DECLINED.
     """
     base = _require_base()
-    task = _get_task_full(base, task_id.strip())
-    return json.dumps(task, ensure_ascii=False, indent=2)
+
+    filter_: Dict[str, Any] = {}
+    if title_contains.strip():
+        filter_["%TITLE"] = title_contains.strip()
+    if status_in.strip():
+        codes = [s.strip() for s in status_in.split(",") if s.strip()]
+        if len(codes) == 1:
+            filter_["STATUS"] = codes[0]
+        else:
+            filter_["STATUS"] = codes
+    if status_not_in.strip():
+        codes = [s.strip() for s in status_not_in.split(",") if s.strip()]
+        if len(codes) == 1:
+            filter_["!STATUS"] = codes[0]
+        else:
+            filter_["!STATUS"] = codes
+    if created_by.strip():
+        filter_["CREATED_BY"] = (
+            _get_profile_id(base) if created_by.strip().lower() == "me"
+            else created_by.strip()
+        )
+    if responsible_id.strip():
+        filter_["RESPONSIBLE_ID"] = (
+            _get_profile_id(base) if responsible_id.strip().lower() == "me"
+            else responsible_id.strip()
+        )
+    if group_id.strip():
+        filter_["GROUP_ID"] = group_id.strip()
+    if parent_id.strip():
+        filter_["PARENT_ID"] = parent_id.strip()
+    if deadline_after.strip():
+        filter_[">=DEADLINE"] = deadline_after.strip()
+    if deadline_before.strip():
+        filter_["<=DEADLINE"] = deadline_before.strip()
+    if extra_filter:
+        filter_.update(extra_filter)
+
+    if not filter_:
+        # Without any filter the API returns *all* tasks the webhook can see.
+        # Default to RESPONSIBLE_ID=me to avoid accidental large dumps.
+        filter_["RESPONSIBLE_ID"] = _get_profile_id(base)
+
+    select = [f.strip() for f in fields.split(",") if f.strip()]
+    order = {order_field.upper(): order_direction.lower()}
+
+    tasks: List[Dict[str, Any]] = []
+    for t in _iter_tasks(base, filter_, select, order):
+        tasks.append(t)
+        if len(tasks) >= min(limit, 500):
+            break
+    return tasks
+
+
+@mcp.tool()
+def get_task(task_id: str) -> Dict[str, Any]:
+    """Get full details of a single task.
+
+    Args:
+        task_id: Numeric task ID (e.g. '1939').
+    """
+    base = _require_base()
+    return _get_task_full(base, str(task_id).strip())
+
+
+# -- Task CRUD ---------------------------------------------------------------
 
 
 @mcp.tool()
@@ -152,105 +307,278 @@ def create_task(
     group_id: str = "",
     accomplices: str = "",
     auditors: str = "",
-) -> str:
-    """Create a new task in Bitrix24.
+    description_in_bbcode: bool = True,
+) -> Dict[str, Any]:
+    """Create a new task.
 
     Args:
         title: Task title (required).
-        description: Task description (HTML/BBCode supported).
-        responsible_id: User ID of the assignee. Defaults to webhook owner.
-        deadline: Deadline in ISO format (e.g. '2026-03-15').
+        description: Task body. By default treated as BBCode (see
+                     description_in_bbcode flag).
+        responsible_id: Assignee user ID. Defaults to webhook owner.
+        deadline: ISO date or datetime (e.g. '2026-03-15' or
+                  '2026-03-15T17:00:00+03:00').
         priority: '0' (low), '1' (normal), '2' (high).
-        parent_id: Parent task ID (to create a subtask).
+        parent_id: Parent task ID for subtasks.
         group_id: Workgroup/project ID.
         accomplices: Comma-separated user IDs of co-executors.
         auditors: Comma-separated user IDs of observers.
+        description_in_bbcode: If True (default) sets DESCRIPTION_IN_BBCODE=Y
+                               so [b]/[list]/etc. render correctly. Set False
+                               for HTML.
     """
     base = _require_base()
-    task_fields: Dict[str, Any] = {"TITLE": title}
+    fields: Dict[str, Any] = {"TITLE": title}
 
     if description:
-        task_fields["DESCRIPTION"] = description
+        fields["DESCRIPTION"] = description
+        fields["DESCRIPTION_IN_BBCODE"] = "Y" if description_in_bbcode else "N"
     if responsible_id.strip():
-        task_fields["RESPONSIBLE_ID"] = responsible_id.strip()
+        fields["RESPONSIBLE_ID"] = responsible_id.strip()
     if deadline.strip():
-        task_fields["DEADLINE"] = deadline.strip()
+        fields["DEADLINE"] = deadline.strip()
     if priority.strip():
-        task_fields["PRIORITY"] = priority.strip()
+        fields["PRIORITY"] = priority.strip()
     if parent_id.strip():
-        task_fields["PARENT_ID"] = parent_id.strip()
+        fields["PARENT_ID"] = parent_id.strip()
     if group_id.strip():
-        task_fields["GROUP_ID"] = group_id.strip()
+        fields["GROUP_ID"] = group_id.strip()
     if accomplices.strip():
-        task_fields["ACCOMPLICES"] = [
+        fields["ACCOMPLICES"] = [
             x.strip() for x in accomplices.split(",") if x.strip()
         ]
     if auditors.strip():
-        task_fields["AUDITORS"] = [
+        fields["AUDITORS"] = [
             x.strip() for x in auditors.split(",") if x.strip()
         ]
 
-    result = _create_task(base, task_fields)
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return _create_task(base, fields)
 
 
 @mcp.tool()
-def update_task(task_id: str, fields_json: str) -> str:
-    """Update an existing Bitrix24 task.
+def update_task(
+    task_id: str,
+    fields: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Update an existing task.
 
     Args:
-        task_id: The numeric task ID to update.
-        fields_json: JSON object with fields to update.
-                     Example: {"DEADLINE": "2026-04-01", "PRIORITY": "2"}
-                     Common fields: TITLE, DESCRIPTION, DEADLINE, STATUS,
-                     PRIORITY, RESPONSIBLE_ID, GROUP_ID, START_DATE_PLAN,
-                     END_DATE_PLAN, PARENT_ID.
+        task_id: Numeric task ID to update.
+        fields: Dict of fields to update. Common fields:
+            TITLE, DESCRIPTION, DEADLINE, STATUS, PRIORITY,
+            RESPONSIBLE_ID, GROUP_ID, START_DATE_PLAN, END_DATE_PLAN,
+            PARENT_ID, ACCOMPLICES (list), AUDITORS (list).
+
+    Note: Closed tasks (STATUS=5) reject DESCRIPTION/TITLE updates with
+    "Нет доступа к редактированию задачи". Use set_description() which
+    auto-renews and closes back, or call renew_task() first.
     """
     base = _require_base()
-    task_fields = json.loads(fields_json)
-    result = _update_task(base, task_id.strip(), task_fields)
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return _update_task(base, str(task_id).strip(), fields)
+
+
+# -- Task lifecycle ----------------------------------------------------------
 
 
 @mcp.tool()
-def list_comments(task_id: str, order: str = "ASC") -> str:
-    """Get all comments on a Bitrix24 task.
+def complete_task(task_id: str) -> Dict[str, Any]:
+    """Mark task as completed (STATUS=5). Uses tasks.task.complete endpoint."""
+    base = _require_base()
+    return _complete_task(base, str(task_id).strip())
+
+
+@mcp.tool()
+def renew_task(task_id: str) -> Dict[str, Any]:
+    """Reopen a closed task. Required before editing DESCRIPTION/TITLE
+    of a completed task.
+
+    Uses tasks.task.renew endpoint.
+    """
+    base = _require_base()
+    return _renew_task(base, str(task_id).strip())
+
+
+@mcp.tool()
+def defer_task(task_id: str) -> Dict[str, Any]:
+    """Mark task as deferred (STATUS=6). Uses tasks.task.defer endpoint."""
+    base = _require_base()
+    return _defer_task(base, str(task_id).strip())
+
+
+@mcp.tool()
+def start_task(task_id: str) -> Dict[str, Any]:
+    """Move task to IN_PROGRESS (STATUS=3). Uses tasks.task.start endpoint.
+
+    Different from setting STATUS=2 via update_task, which sets PENDING.
+    """
+    base = _require_base()
+    return _start_task(base, str(task_id).strip())
+
+
+@mcp.tool()
+def pause_task(task_id: str) -> Dict[str, Any]:
+    """Pause an in-progress task (back to PENDING).
+
+    Uses tasks.task.pause endpoint.
+    """
+    base = _require_base()
+    return _pause_task(base, str(task_id).strip())
+
+
+@mcp.tool()
+def delegate_task(task_id: str, user_id: str) -> Dict[str, Any]:
+    """Reassign a task to another user. Uses tasks.task.delegate endpoint.
 
     Args:
-        task_id: The numeric task ID.
+        task_id: Task ID.
+        user_id: New responsible user ID.
+    """
+    base = _require_base()
+    return _delegate_task(base, str(task_id).strip(), str(user_id).strip())
+
+
+# -- High-level helpers ------------------------------------------------------
+
+
+@mcp.tool()
+def set_description(
+    task_id: str,
+    description: str,
+    in_bbcode: bool = True,
+) -> Dict[str, Any]:
+    """Update task description, auto-handling closed tasks.
+
+    If the task is in COMPLETED status (5), this tool will:
+        1) renew the task (status → 2 PENDING),
+        2) update DESCRIPTION,
+        3) re-complete it (status → 5).
+
+    For non-closed tasks just updates DESCRIPTION directly.
+
+    Args:
+        task_id: Task ID.
+        description: New description text.
+        in_bbcode: If True (default) sets DESCRIPTION_IN_BBCODE=Y.
+
+    Returns:
+        Dict with `task_id`, `was_closed`, and the final task state.
+    """
+    base = _require_base()
+    tid = str(task_id).strip()
+    task = _get_task_full(base, tid)
+    status = int(_get_any_field(task, "STATUS") or 0)
+    was_closed = status == int(TaskStatus.COMPLETED)
+
+    if was_closed:
+        _renew_task(base, tid)
+
+    fields: Dict[str, Any] = {"DESCRIPTION": description}
+    if in_bbcode:
+        fields["DESCRIPTION_IN_BBCODE"] = "Y"
+    else:
+        fields["DESCRIPTION_IN_BBCODE"] = "N"
+
+    updated = _update_task(base, tid, fields)
+
+    if was_closed:
+        _complete_task(base, tid)
+        # Re-fetch final state to reflect re-completion timestamp
+        updated = _get_task_full(base, tid)
+
+    return {
+        "task_id": tid,
+        "was_closed": was_closed,
+        "task": updated,
+    }
+
+
+@mcp.tool()
+def assign(task_id: str, user_id: str) -> Dict[str, Any]:
+    """Set RESPONSIBLE_ID on a task (alias for the common case).
+
+    Use delegate_task if you want Bitrix24 to send the standard
+    "task delegated" notification.
+    """
+    base = _require_base()
+    return _update_task(
+        base, str(task_id).strip(), {"RESPONSIBLE_ID": str(user_id).strip()}
+    )
+
+
+def _add_member(role: str, task_id: str, user_id: str) -> Dict[str, Any]:
+    """Internal: add a user to ACCOMPLICES or AUDITORS without overwriting."""
+    base = _require_base()
+    tid = str(task_id).strip()
+    uid = str(user_id).strip()
+
+    task = _get_task_full(base, tid)
+    field_lc = role.lower()  # 'accomplices' or 'auditors'
+    field_uc = role.upper()
+    current = _get_any_field(task, field_uc) or _get_any_field(task, field_lc) or []
+    if not isinstance(current, list):
+        current = [current]
+    current_str = [str(x) for x in current if x is not None]
+
+    if uid in current_str:
+        return {"task_id": tid, "field": field_uc, "added": False, "reason": "already member"}
+
+    current_str.append(uid)
+    _update_task(base, tid, {field_uc: current_str})
+    return {"task_id": tid, "field": field_uc, "added": True, "members": current_str}
+
+
+@mcp.tool()
+def add_accomplice(task_id: str, user_id: str) -> Dict[str, Any]:
+    """Add a co-executor (accomplice) to a task without overwriting existing ones."""
+    return _add_member("accomplices", task_id, user_id)
+
+
+@mcp.tool()
+def add_observer(task_id: str, user_id: str) -> Dict[str, Any]:
+    """Add an observer (auditor) to a task without overwriting existing ones."""
+    return _add_member("auditors", task_id, user_id)
+
+
+# -- Comments ----------------------------------------------------------------
+
+
+@mcp.tool()
+def list_comments(task_id: str, order: str = "ASC") -> List[Dict[str, Any]]:
+    """List comments on a task.
+
+    Args:
+        task_id: Numeric task ID.
         order: 'ASC' (oldest first) or 'DESC' (newest first).
     """
     base = _require_base()
-    comments = _fetch_comments(base, task_id.strip(), order=order.upper())
-    return json.dumps(comments, ensure_ascii=False, indent=2)
+    return _fetch_comments(base, str(task_id).strip(), order=order.upper())
 
 
 @mcp.tool()
-def add_comment(task_id: str, message: str) -> str:
-    """Add a comment to a Bitrix24 task.
+def add_comment(task_id: str, message: str) -> Dict[str, Any]:
+    """Add a comment to a task.
 
     Args:
-        task_id: The numeric task ID.
+        task_id: Numeric task ID.
         message: Comment text (plain text or BBCode).
     """
     base = _require_base()
-    comment_id = _add_task_comment(base, task_id.strip(), message)
-    return json.dumps({"comment_id": comment_id}, ensure_ascii=False)
+    comment_id = _add_task_comment(base, str(task_id).strip(), message)
+    return {"comment_id": comment_id}
+
+
+# -- Subtree -----------------------------------------------------------------
 
 
 @mcp.tool()
-def list_child_tasks(parent_id: str) -> str:
-    """List direct child tasks (subtasks) of a given parent task.
+def list_child_tasks(parent_id: str) -> List[Dict[str, Any]]:
+    """List direct children of a task.
 
-    Args:
-        parent_id: The numeric parent task ID.
-
-    Returns subtasks with fields: ID, TITLE, STATUS, DEADLINE,
-    RESPONSIBLE_ID, CREATED_BY, GROUP_ID, PARENT_ID.
+    Returns subtasks with: ID, TITLE, STATUS, DEADLINE, RESPONSIBLE_ID,
+    CREATED_BY, GROUP_ID, PARENT_ID.
     """
     base = _require_base()
-    children = _list_children(base, parent_id.strip())
-    return json.dumps(children, ensure_ascii=False, indent=2)
+    return _list_children(base, str(parent_id).strip())
 
 
 @mcp.tool()
@@ -258,25 +586,20 @@ def export_subtree(
     root_id: str,
     include_comments: bool = True,
     max_nodes: int = 200,
-) -> str:
-    """Export a task and its entire subtree (BFS) with optional comments.
+) -> Dict[str, Any]:
+    """Export a task and its subtree (BFS) as a JSON bundle.
 
     Args:
-        root_id: The root task ID to start from.
+        root_id: Root task ID.
         include_comments: Include comments for each task (default: true).
-        max_nodes: Safety limit for subtree size (default: 200).
-
-    Returns a JSON bundle with meta, and tasks keyed by ID
-    (each with 'task', 'comments', 'children').
+        max_nodes: Safety cap (default: 200).
     """
     base = _require_base()
-    task_ids = _collect_subtree(base, root_id.strip(), max_nodes=max_nodes)
+    rid = str(root_id).strip()
+    task_ids = _collect_subtree(base, rid, max_nodes=max_nodes)
 
     bundle: Dict[str, Any] = {
-        "meta": {
-            "root_id": root_id,
-            "task_count": len(task_ids),
-        },
+        "meta": {"root_id": rid, "task_count": len(task_ids)},
         "tasks": {},
     }
 
@@ -285,14 +608,13 @@ def export_subtree(
         comments: Optional[List[Dict[str, Any]]] = None
         if include_comments:
             comments = _fetch_comments(base, tid, order="ASC")
-        children = _list_children(base, tid)
         bundle["tasks"][tid] = {
             "task": task,
             "comments": comments,
-            "children": children,
+            "children": _list_children(base, tid),
         }
 
-    return json.dumps(bundle, ensure_ascii=False, indent=2)
+    return bundle
 
 
 @mcp.tool()
@@ -304,21 +626,20 @@ def shift_task_dates(
     comment_text: str = "",
     comment_on: str = "root",
     dry_run: bool = False,
-) -> str:
-    """Shift date fields (DEADLINE, START_DATE_PLAN, END_DATE_PLAN)
-    forward or backward by N months for a task and optionally its subtree.
+) -> Dict[str, Any]:
+    """Shift DEADLINE/START_DATE_PLAN/END_DATE_PLAN by N months.
 
     Args:
-        root_id: The task ID (and root of subtree if include_subtree).
-        months: Months to shift. Positive = forward, negative = backward.
-        include_subtree: Also shift all subtasks recursively (default: true).
-        post_comment: Add a comment documenting the shift (default: true).
-        comment_text: Custom comment text. If empty, auto-generated.
-        comment_on: Where to comment: 'root', 'all', or 'none'.
-        dry_run: Preview changes without applying (default: false).
+        root_id: Root task ID.
+        months: Months to shift (positive = forward, negative = back).
+        include_subtree: Also shift children (default: true).
+        post_comment: Add a comment per affected task (default: true).
+        comment_text: Custom comment, auto-generated if empty.
+        comment_on: 'root' | 'all' | 'none' (default: 'root').
+        dry_run: Preview only (default: false).
     """
     base = _require_base()
-    root_id = root_id.strip()
+    rid = str(root_id).strip()
 
     if not comment_text.strip():
         direction = "вперёд" if months > 0 else "назад"
@@ -327,12 +648,10 @@ def shift_task_dates(
     select = ["ID", "TITLE", "STATUS", "DEADLINE", "START_DATE_PLAN", "END_DATE_PLAN"]
 
     if include_subtree:
-        subtree = _collect_subtree_with_data(base, root_id, select)
+        subtree = _collect_subtree_with_data(base, rid, select)
     else:
-        tasks = list(_iter_tasks(base, {"ID": root_id}, select, {"ID": "ASC"}))
-        subtree: Dict[str, Dict[str, Any]] = {}
-        if tasks:
-            subtree[root_id] = tasks[0]
+        tasks = list(_iter_tasks(base, {"ID": rid}, select, {"ID": "ASC"}))
+        subtree = {rid: tasks[0]} if tasks else {}
 
     ids = sorted(subtree.keys(), key=lambda s: int(s) if s.isdigit() else s)
 
@@ -355,7 +674,7 @@ def shift_task_dates(
                 changed[f] = new_raw
 
         if post_comment and comment_on != "none":
-            should = comment_on == "all" or (comment_on == "root" and tid == root_id)
+            should = comment_on == "all" or (comment_on == "root" and tid == rid)
             if should:
                 comment_targets.append((tid, title))
 
@@ -363,7 +682,7 @@ def shift_task_dates(
             updates.append((tid, changed, title))
 
     result: Dict[str, Any] = {
-        "root_id": root_id,
+        "root_id": rid,
         "subtree_size": len(ids),
         "tasks_with_changes": len(updates),
         "dry_run": dry_run,
@@ -373,32 +692,33 @@ def shift_task_dates(
 
     if dry_run:
         for tid, fields, title in updates:
-            result["changes"].append({
-                "task_id": tid,
-                "title": title,
-                "fields": fields,
-            })
-        return json.dumps(result, ensure_ascii=False, indent=2)
+            result["changes"].append(
+                {"task_id": tid, "title": title, "fields": fields}
+            )
+        return result
 
-    # Apply updates
     ok = 0
     failed = 0
     for tid, fields, title in updates:
         try:
             _update_task(base, tid, fields)
             ok += 1
-            result["changes"].append({
-                "task_id": tid, "title": title,
-                "fields": fields, "status": "ok",
-            })
+            result["changes"].append(
+                {"task_id": tid, "title": title, "fields": fields, "status": "ok"}
+            )
         except Exception as e:
             failed += 1
-            result["changes"].append({
-                "task_id": tid, "title": title,
-                "fields": fields, "status": "error", "error": str(e),
-            })
+            err = _err_dict(e).get("error", {})
+            result["changes"].append(
+                {
+                    "task_id": tid,
+                    "title": title,
+                    "fields": fields,
+                    "status": "error",
+                    "error": err,
+                }
+            )
 
-    # Post comments
     comments_ok = 0
     for tid, title in comment_targets:
         try:
@@ -410,42 +730,32 @@ def shift_task_dates(
     result["updates_ok"] = ok
     result["updates_failed"] = failed
     result["comments_ok"] = comments_ok
+    return result
 
-    return json.dumps(result, ensure_ascii=False, indent=2)
+
+# -- Search ------------------------------------------------------------------
 
 
 @mcp.tool()
-def find_user(full_name: str) -> str:
-    """Find a Bitrix24 user ID by full name.
+def find_user(full_name: str) -> Dict[str, Any]:
+    """Find user ID by 'Имя Фамилия' format.
 
-    Args:
-        full_name: 'FirstName LastName' format (e.g. 'Александр Минаев').
-
-    Returns user_id if found, null otherwise.
+    Returns {"full_name": ..., "user_id": "<id>" | null}.
     """
     base = _require_base()
     user_id = _find_user_id_by_full_name(base, full_name.strip())
-    return json.dumps(
-        {"full_name": full_name, "user_id": user_id},
-        ensure_ascii=False,
-    )
+    return {"full_name": full_name, "user_id": user_id}
 
 
 @mcp.tool()
-def find_workgroup(name: str) -> str:
-    """Find a Bitrix24 workgroup (project) ID by its exact name.
+def find_workgroup(name: str) -> Dict[str, Any]:
+    """Find workgroup (project) ID by exact name.
 
-    Args:
-        name: Exact workgroup name (e.g. 'Пульт').
-
-    Returns group_id if found, null otherwise.
+    Returns {"name": ..., "group_id": "<id>" | null}.
     """
     base = _require_base()
     group_id = _find_workgroup_id_by_name(base, name.strip())
-    return json.dumps(
-        {"name": name, "group_id": group_id},
-        ensure_ascii=False,
-    )
+    return {"name": name, "group_id": group_id}
 
 
 # -- Entry point -------------------------------------------------------------
