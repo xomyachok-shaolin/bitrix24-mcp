@@ -371,6 +371,70 @@ def _find_user_id_by_full_name(base: str, full_name: str) -> Optional[str]:
     return None
 
 
+# -- Checklist items ---------------------------------------------------------
+# Bitrix24 REST endpoints live under the *legacy* `task.checklistitem.*`
+# namespace (not `tasks.task.checklistitem.*` as one might expect — that
+# returns ERROR_METHOD_NOT_FOUND). Parameter names are uppercase: TASKID,
+# ITEMID, FIELDS. Methods: getlist, complete, renew, add, update, delete,
+# isactioncomplete.
+
+
+def _checklist_get_list(base: str, task_id: str) -> List[Dict[str, Any]]:
+    """Return all checklist items for a task as a flat list.
+
+    Each item is a dict with keys: ID, TASK_ID, PARENT_ID, CREATED_BY,
+    TITLE, SORT_INDEX, IS_COMPLETE ('Y'|'N'), IS_IMPORTANT, TOGGLED_BY,
+    TOGGLED_DATE.
+    """
+    url = f"{base}/task.checklistitem.getlist.json"
+    parsed = _http_call_json(url, {"TASKID": task_id})
+    result = parsed.get("result", [])
+    if isinstance(result, list):
+        return result
+    if isinstance(result, dict):
+        return list(result.get("items", []) or result.values())
+    return []
+
+
+def _checklist_complete(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
+    url = f"{base}/task.checklistitem.complete.json"
+    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    return {"result": parsed.get("result")}
+
+
+def _checklist_renew(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
+    url = f"{base}/task.checklistitem.renew.json"
+    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    return {"result": parsed.get("result")}
+
+
+def _checklist_add(base: str, task_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+    """Add a checklist item. fields keys (uppercase per Bitrix):
+
+    TITLE (str, required), PARENT_ID (str, optional - for nested items),
+    SORT_INDEX (int), IS_IMPORTANT ('Y'|'N'), IS_COMPLETE ('Y'|'N').
+    """
+    url = f"{base}/task.checklistitem.add.json"
+    parsed = _http_call_json(url, {"TASKID": task_id, "FIELDS": fields})
+    return {"result": parsed.get("result")}
+
+
+def _checklist_update(
+    base: str, task_id: str, item_id: str, fields: Dict[str, Any]
+) -> Dict[str, Any]:
+    url = f"{base}/task.checklistitem.update.json"
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "ITEMID": item_id, "FIELDS": fields}
+    )
+    return {"result": parsed.get("result")}
+
+
+def _checklist_delete(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
+    url = f"{base}/task.checklistitem.delete.json"
+    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    return {"result": parsed.get("result")}
+
+
 def _format_tsv(tasks: Iterable[Dict[str, Any]]) -> None:
     print("ID\tTITLE\tSTATUS\tDEADLINE")
     for t in tasks:

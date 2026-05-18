@@ -29,6 +29,12 @@ from mcp.server.fastmcp import FastMCP
 # -- Import existing Bitrix24 helpers ----------------------------------------
 from b24_tasks import (
     BitrixError,
+    _checklist_add,
+    _checklist_complete,
+    _checklist_delete,
+    _checklist_get_list,
+    _checklist_renew,
+    _checklist_update,
     _complete_task,
     _create_task,
     _defer_task,
@@ -565,6 +571,129 @@ def add_comment(task_id: str, message: str) -> Dict[str, Any]:
     base = _require_base()
     comment_id = _add_task_comment(base, str(task_id).strip(), message)
     return {"comment_id": comment_id}
+
+
+# -- Checklist items ---------------------------------------------------------
+# Use `get_checklist` first to learn item IDs (e.g. 122/123/124/125 in
+# task 154). Then complete/renew/update individual items. The MCP server
+# returns Bitrix-shaped dicts (uppercase keys: ID, TITLE, IS_COMPLETE,
+# PARENT_ID, ...).
+
+
+@mcp.tool()
+def get_checklist(task_id: str) -> List[Dict[str, Any]]:
+    """List all checklist items of a task.
+
+    Args:
+        task_id: Numeric task ID.
+
+    Returns:
+        Flat list of items. Each item is a dict with at least:
+            ID, TITLE, IS_COMPLETE ('Y'|'N'), IS_IMPORTANT ('Y'|'N'),
+            PARENT_ID (str|"0" for root), SORT_INDEX.
+    """
+    base = _require_base()
+    try:
+        return _checklist_get_list(base, str(task_id).strip())
+    except BitrixError as e:
+        return [{"error": _err_dict(e).get("error")}]
+
+
+@mcp.tool()
+def complete_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
+    """Mark a checklist item as completed (IS_COMPLETE='Y').
+
+    Args:
+        task_id: Numeric task ID.
+        item_id: Numeric item ID (from get_checklist).
+    """
+    base = _require_base()
+    return _checklist_complete(base, str(task_id).strip(), str(item_id).strip())
+
+
+@mcp.tool()
+def renew_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
+    """Re-open a completed checklist item (IS_COMPLETE='N')."""
+    base = _require_base()
+    return _checklist_renew(base, str(task_id).strip(), str(item_id).strip())
+
+
+@mcp.tool()
+def add_checklist_item(
+    task_id: str,
+    title: str,
+    parent_id: str = "0",
+    is_important: str = "N",
+    is_complete: str = "N",
+) -> Dict[str, Any]:
+    """Add a new checklist item.
+
+    Args:
+        task_id: Numeric task ID.
+        title: Item text.
+        parent_id: '0' for top-level item, or numeric ID of a parent
+                   item for nested items (e.g. sub-bullet under a group).
+        is_important: 'Y' or 'N' (default 'N').
+        is_complete: 'Y' or 'N' (default 'N'; useful only when seeding
+                     pre-completed items, normally leave 'N').
+    """
+    fields: Dict[str, Any] = {
+        "TITLE": title,
+        "PARENT_ID": parent_id,
+        "IS_IMPORTANT": is_important,
+        "IS_COMPLETE": is_complete,
+    }
+    base = _require_base()
+    return _checklist_add(base, str(task_id).strip(), fields)
+
+
+@mcp.tool()
+def update_checklist_item(
+    task_id: str,
+    item_id: str,
+    title: str = "",
+    is_complete: str = "",
+    is_important: str = "",
+    parent_id: str = "",
+    sort_index: str = "",
+) -> Dict[str, Any]:
+    """Update one or more fields of a checklist item.
+
+    Args:
+        task_id: Numeric task ID.
+        item_id: Numeric item ID.
+        title: New text (omit / empty to keep current).
+        is_complete: 'Y' or 'N' (omit to keep current). Prefer
+                     complete_checklist_item / renew_checklist_item for
+                     toggling completion.
+        is_important: 'Y' or 'N'.
+        parent_id: Move item to a different parent.
+        sort_index: New numeric sort index as string.
+    """
+    fields: Dict[str, Any] = {}
+    if title:
+        fields["TITLE"] = title
+    if is_complete:
+        fields["IS_COMPLETE"] = is_complete
+    if is_important:
+        fields["IS_IMPORTANT"] = is_important
+    if parent_id:
+        fields["PARENT_ID"] = parent_id
+    if sort_index:
+        fields["SORT_INDEX"] = sort_index
+    if not fields:
+        return {"error": {"code": "NO_FIELDS", "description": "Nothing to update"}}
+    base = _require_base()
+    return _checklist_update(
+        base, str(task_id).strip(), str(item_id).strip(), fields
+    )
+
+
+@mcp.tool()
+def delete_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
+    """Delete a checklist item from a task."""
+    base = _require_base()
+    return _checklist_delete(base, str(task_id).strip(), str(item_id).strip())
 
 
 # -- Subtree -----------------------------------------------------------------

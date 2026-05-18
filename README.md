@@ -35,6 +35,12 @@ MCP-сервер для управления задачами Bitrix24 чере�
 | `add_observer` | Добавить наблюдателя без затирания списка |
 | `list_comments` | Комментарии к задаче |
 | `add_comment` | Добавить комментарий |
+| `get_checklist` | Список пунктов чек-листа задачи (legacy `task.checklistitem.getlist`) |
+| `complete_checklist_item` | Отметить пункт чек-листа выполненным |
+| `renew_checklist_item` | Снять отметку выполнения с пункта чек-листа |
+| `add_checklist_item` | Добавить пункт чек-листа (`PARENT_ID="0"` для корневого) |
+| `update_checklist_item` | Обновить поля пункта (TITLE, IS_COMPLETE, IS_IMPORTANT, PARENT_ID, SORT_INDEX) |
+| `delete_checklist_item` | Удалить пункт чек-листа |
 | `list_child_tasks` | Дочерние задачи |
 | `export_subtree` | Экспорт дерева задач в JSON-bundle |
 | `shift_task_dates` | Массовый сдвиг дедлайнов |
