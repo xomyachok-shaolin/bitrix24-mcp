@@ -16,15 +16,27 @@ Design notes:
       even when generic tasks.task.update would be rejected (e.g. closed task).
     - find_tasks supports multi-field filters and the Bitrix REST operator
       syntax: %TITLE (LIKE), !STATUS (NOT EQUAL), <DEADLINE / >DEADLINE, etc.
+    - Отчёты и сообщения — в ЧАТ задачи (chat_read / chat_post / chat_upload,
+      модуль b24_chat): add_comment / list_comments работают с форумом,
+      которого не видно в интерфейсе (см. CLAUDE.md). Запись в чат — только
+      с dry_run=False, по умолчанию сухой прогон.
+    - Правило владельца (CLAUDE.md) проверяется ДО записи в каждом инструменте,
+      который пишет в существующую задачу (update/lifecycle/участники/описание/
+      комментарий/чек-лист/сдвиг дат/чат): задача, где кроме 41 есть кто-то ещё,
+      или отложенная (статус 6) — отказ OWNER_GUARD, ни одной записи. Исключений
+      в MCP нет: запись в задачу с другими участниками — только через CLI
+      b24_report.py по записи владельца в grants.json (см. README).
 """
 from __future__ import annotations
 
 import os
 import sys
 from enum import IntEnum
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Union
 
 from mcp.server.fastmcp import FastMCP
+
+import b24_chat
 
 # -- Import existing Bitrix24 helpers ----------------------------------------
 from b24_tasks import (
@@ -51,6 +63,7 @@ from b24_tasks import (
     _renew_task,
     _start_task,
     _update_task,
+    redact_webhook,
 )
 from export_task_bundle import (
     _collect_subtree,
@@ -116,16 +129,44 @@ def _require_base() -> str:
 
 
 def _err_dict(exc: BaseException) -> Dict[str, Any]:
-    """Convert a BitrixError (or generic exception) into a structured dict."""
+    """Convert a BitrixError (or generic exception) into a structured dict.
+
+    Токен вебхука из описания вырезается: ответ инструмента уходит клиенту MCP.
+    """
     if isinstance(exc, BitrixError):
         return {
             "error": {
                 "code": exc.code,
-                "description": exc.description,
+                "description": redact_webhook(exc.description, _BASE),
                 "status": exc.status,
             }
         }
-    return {"error": {"code": "UNEXPECTED", "description": str(exc)}}
+    return {"error": {"code": "UNEXPECTED", "description": redact_webhook(exc, _BASE)}}
+
+
+# -- Правило владельца перед записью ------------------------------------------
+
+
+def _owner_task(task_id: Any) -> tuple[str, str, Dict[str, Any]]:
+    """Перед записью: прочитать задачу (tasks.task.get) и проверить правило владельца.
+
+    Возвращает (base, tid, task). В задаче есть кто-то кроме 41, она отложена
+    (статус 6) или данных не хватает — GuardRefusal (OWNER_GUARD), до записи.
+    """
+    base = _require_base()
+    tid = b24_chat.normalize_task_id(task_id)
+    task = _get_task_full(base, tid)
+    b24_chat.owner_only_guard(task)
+    return base, tid, task
+
+
+def _guarded_write(task_id: Any, write: Callable[..., Any], *args: Any) -> Any:
+    """write(base, tid, *args) — только после _owner_task; отказ — {"error": …}."""
+    try:
+        base, tid, _ = _owner_task(task_id)
+    except BitrixError as exc:
+        return _err_dict(exc)
+    return write(base, tid, *args)
 
 
 # -- Profile -----------------------------------------------------------------
@@ -378,9 +419,11 @@ def update_task(
     Note: Closed tasks (STATUS=5) reject DESCRIPTION/TITLE updates with
     "Нет доступа к редактированию задачи". Use set_description() which
     auto-renews and closes back, or call renew_task() first.
+
+    Правило владельца — до записи: задача с другими участниками или
+    отложенная (статус 6) — {"error": {"code": "OWNER_GUARD", …}}.
     """
-    base = _require_base()
-    return _update_task(base, str(task_id).strip(), fields)
+    return _guarded_write(task_id, _update_task, fields)
 
 
 # -- Task lifecycle ----------------------------------------------------------
@@ -388,9 +431,11 @@ def update_task(
 
 @mcp.tool()
 def complete_task(task_id: str) -> Dict[str, Any]:
-    """Mark task as completed (STATUS=5). Uses tasks.task.complete endpoint."""
-    base = _require_base()
-    return _complete_task(base, str(task_id).strip())
+    """Mark task as completed (STATUS=5). Uses tasks.task.complete endpoint.
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
+    """
+    return _guarded_write(task_id, _complete_task)
 
 
 @mcp.tool()
@@ -398,17 +443,19 @@ def renew_task(task_id: str) -> Dict[str, Any]:
     """Reopen a closed task. Required before editing DESCRIPTION/TITLE
     of a completed task.
 
-    Uses tasks.task.renew endpoint.
+    Uses tasks.task.renew endpoint. Правило владельца — до записи
+    (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _renew_task(base, str(task_id).strip())
+    return _guarded_write(task_id, _renew_task)
 
 
 @mcp.tool()
 def defer_task(task_id: str) -> Dict[str, Any]:
-    """Mark task as deferred (STATUS=6). Uses tasks.task.defer endpoint."""
-    base = _require_base()
-    return _defer_task(base, str(task_id).strip())
+    """Mark task as deferred (STATUS=6). Uses tasks.task.defer endpoint.
+
+    Правило владельца — до записи (чужая или уже отложенная — OWNER_GUARD).
+    """
+    return _guarded_write(task_id, _defer_task)
 
 
 @mcp.tool()
@@ -416,19 +463,19 @@ def start_task(task_id: str) -> Dict[str, Any]:
     """Move task to IN_PROGRESS (STATUS=3). Uses tasks.task.start endpoint.
 
     Different from setting STATUS=2 via update_task, which sets PENDING.
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _start_task(base, str(task_id).strip())
+    return _guarded_write(task_id, _start_task)
 
 
 @mcp.tool()
 def pause_task(task_id: str) -> Dict[str, Any]:
     """Pause an in-progress task (back to PENDING).
 
-    Uses tasks.task.pause endpoint.
+    Uses tasks.task.pause endpoint. Правило владельца — до записи
+    (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _pause_task(base, str(task_id).strip())
+    return _guarded_write(task_id, _pause_task)
 
 
 @mcp.tool()
@@ -438,9 +485,10 @@ def delegate_task(task_id: str, user_id: str) -> Dict[str, Any]:
     Args:
         task_id: Task ID.
         user_id: New responsible user ID.
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _delegate_task(base, str(task_id).strip(), str(user_id).strip())
+    return _guarded_write(task_id, _delegate_task, str(user_id).strip())
 
 
 # -- High-level helpers ------------------------------------------------------
@@ -468,10 +516,13 @@ def set_description(
 
     Returns:
         Dict with `task_id`, `was_closed`, and the final task state.
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    tid = str(task_id).strip()
-    task = _get_task_full(base, tid)
+    try:
+        base, tid, task = _owner_task(task_id)
+    except BitrixError as exc:
+        return _err_dict(exc)
     status = int(_get_any_field(task, "STATUS") or 0)
     was_closed = status == int(TaskStatus.COMPLETED)
 
@@ -503,21 +554,22 @@ def assign(task_id: str, user_id: str) -> Dict[str, Any]:
     """Set RESPONSIBLE_ID on a task (alias for the common case).
 
     Use delegate_task if you want Bitrix24 to send the standard
-    "task delegated" notification.
+    "task delegated" notification. Правило владельца — до записи
+    (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _update_task(
-        base, str(task_id).strip(), {"RESPONSIBLE_ID": str(user_id).strip()}
-    )
+    return _guarded_write(task_id, _update_task, {"RESPONSIBLE_ID": str(user_id).strip()})
 
 
 def _add_member(role: str, task_id: str, user_id: str) -> Dict[str, Any]:
-    """Internal: add a user to ACCOMPLICES or AUDITORS without overwriting."""
-    base = _require_base()
-    tid = str(task_id).strip()
-    uid = str(user_id).strip()
+    """Internal: add a user to ACCOMPLICES or AUDITORS without overwriting.
 
-    task = _get_task_full(base, tid)
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
+    """
+    try:
+        base, tid, task = _owner_task(task_id)
+    except BitrixError as exc:
+        return _err_dict(exc)
+    uid = str(user_id).strip()
     field_lc = role.lower()  # 'accomplices' or 'auditors'
     field_uc = role.upper()
     current = _get_any_field(task, field_uc) or _get_any_field(task, field_lc) or []
@@ -550,7 +602,10 @@ def add_observer(task_id: str, user_id: str) -> Dict[str, Any]:
 
 @mcp.tool()
 def list_comments(task_id: str, order: str = "ASC") -> List[Dict[str, Any]]:
-    """List comments on a task.
+    """УСТАРЕЛО: читает ФОРУМ задачи (task.commentitem.getlist), а не её чат.
+
+    Форум в интерфейсе не виден (см. CLAUDE.md): прочитанное здесь ничего не
+    говорит о том, что видит человек. Для проверки записи — chat_read.
 
     Args:
         task_id: Numeric task ID.
@@ -562,15 +617,148 @@ def list_comments(task_id: str, order: str = "ASC") -> List[Dict[str, Any]]:
 
 @mcp.tool()
 def add_comment(task_id: str, message: str) -> Dict[str, Any]:
-    """Add a comment to a task.
+    """УСТАРЕЛО: пишет в невидимый ФОРУМ задачи — используйте chat_post.
+
+    Портал показывает чат задачи, а комментарии уходят в форум, которого в
+    интерфейсе нет; task.commentitem.add к тому же отвечает успехом и ничего
+    не сохраняет (проверено 18.08.2026, см. CLAUDE.md). Правило владельца
+    проверяется до записи: задача с другими участниками или отложенная
+    (статус 6) — OWNER_GUARD.
 
     Args:
         task_id: Numeric task ID.
         message: Comment text (plain text or BBCode).
     """
-    base = _require_base()
-    comment_id = _add_task_comment(base, str(task_id).strip(), message)
-    return {"comment_id": comment_id}
+    result = _guarded_write(task_id, _add_task_comment, message)
+    return result if isinstance(result, dict) else {"comment_id": result}
+
+
+# -- Task chat (то, что видит человек) ---------------------------------------
+
+
+def _chat_transport() -> b24_chat.Transport:
+    """JSON-транспорт к порталу: чтение с повтором, запись без (см. b24_transport)."""
+    return b24_chat.JsonTransport(_require_base())
+
+
+@mcp.tool()
+def chat_read(task_id: str, limit: int = 20) -> Dict[str, Any]:
+    """Прочитать последние сообщения ЧАТА задачи (im.dialog.messages.get).
+
+    Это тот же канал, который видит человек, — единственное подтверждение
+    записи (CLAUDE.md). Только чтение.
+
+    Args:
+        task_id: Numeric task ID.
+        limit: Сколько последних сообщений (1–50, по умолчанию 20).
+    """
+    try:
+        transport = _chat_transport()
+        task = b24_chat.get_task(transport, task_id)
+        chat_id = b24_chat.task_chat_id(task)
+        return b24_chat.chat_read(transport, chat_id, limit=limit)
+    except BitrixError as exc:
+        return _err_dict(exc)
+
+
+def _duplicate(found: Any, what: str) -> Dict[str, Any]:
+    return {"error": {
+        "code": "DUPLICATE",
+        "description": (f"{what} уже есть среди последних сообщений чата (сообщение "
+                        f"{found.get('id')}) — повторный вызов дал бы дубль. Если нужно "
+                        "ещё раз — allow_duplicate=True."),
+        "status": None,
+    }}
+
+
+@mcp.tool()
+def chat_post(
+    task_id: str,
+    text: str,
+    attach: Optional[Union[Dict[str, Any], List[Any]]] = None,
+    dry_run: bool = True,
+    allow_duplicate: bool = False,
+) -> Dict[str, Any]:
+    """Сообщение в ЧАТ задачи (im.message.add). По умолчанию — СУХОЙ ПРОГОН.
+
+    Перед записью спросите владельца; запись — только dry_run=False.
+    Отказ, если в задаче есть кто-то кроме 41 (RESPONSIBLE_ID, CREATED_BY,
+    ACCOMPLICES, AUDITORS) или она отложена (статус 6); исключений здесь нет
+    (задача с другими участниками — только через владельца, см. README,
+    «Разрешение владельца»). Проверки: текст
+    ≤ 20 000 знаков (длиннее Б24 молча режет), ATTACH < 60 000 в
+    сериализованном виде, GRID — DISPLAY ROW/BLOCK/LINE (TABLE не выводится),
+    одинаковый у всех элементов блока. После записи — сверка чтением чата.
+    Запись не повторяется автоматически (иначе дубли).
+
+    Args:
+        task_id: Numeric task ID.
+        text: Текст сообщения (BBCode чата: [B] [I] [U] [S] [COLOR] [URL] ...;
+              [TABLE] и [LIST] не поддерживаются).
+        attach: ATTACH — {"BLOCKS": [...]} или список блоков (MESSAGE, LINK,
+                GRID, IMAGE по абсолютному URL, FILE, DELIMITER).
+        dry_run: True (по умолчанию) — вернуть, что было бы отправлено.
+        allow_duplicate: False (по умолчанию) — не отправлять, если такой же
+                         текст уже есть среди последних 20 сообщений чата.
+    """
+    try:
+        transport = _chat_transport()
+        task = b24_chat.get_task(transport, task_id)
+        plan = b24_chat.chat_post(transport, task, text, attach)  # guard и лимиты — без сети
+        if dry_run:
+            return plan
+        found = None if allow_duplicate else b24_chat.already_in_chat(
+            transport, plan["chat_id"], text=text)
+        if found:
+            return _duplicate(found, "Такое же сообщение")
+        return b24_chat.chat_post(transport, task, text, attach, dry_run=False)
+    except BitrixError as exc:
+        return _err_dict(exc)
+
+
+@mcp.tool()
+def chat_upload(
+    task_id: str,
+    path: str,
+    message: str = "",
+    dry_run: bool = True,
+    disk_file_id: Optional[int] = None,
+    allow_duplicate: bool = False,
+) -> Dict[str, Any]:
+    """Файл в ЧАТ задачи (im.v2.File.upload). По умолчанию — СУХОЙ ПРОГОН.
+
+    Если портал не знает im.v2.File.upload (ERROR_METHOD_NOT_FOUND) —
+    откат на im.disk.folder.get → disk.folder.uploadFile → im.disk.file.commit.
+    Те же правила владельца, что у chat_post (исключений нет); файл до
+    100 МБ; после записи — сверка чтением чата. Запись не повторяется
+    автоматически.
+
+    Args:
+        task_id: Numeric task ID.
+        path: Путь к локальному файлу.
+        message: Подпись к файлу (необязательно).
+        dry_run: True (по умолчанию) — вернуть, что было бы отправлено.
+        disk_file_id: Продолжить прерванный откат: файл уже на Диске чата
+                      (ошибка PARTIAL_UPLOAD назовёт ID) — только прикрепить.
+                      Перед этим disk.file.get: имя, размер и папка чата должны
+                      совпасть, иначе DISK_FILE_MISMATCH и ничего не уходит.
+        allow_duplicate: False (по умолчанию) — не загружать, если файл с таким
+                         именем уже есть среди последних 20 сообщений чата.
+    """
+    try:
+        transport = _chat_transport()
+        task = b24_chat.get_task(transport, task_id)
+        plan = b24_chat.file_upload(transport, task, path, message, disk_file_id=disk_file_id)
+        if dry_run:
+            return plan
+        found = None if allow_duplicate else b24_chat.already_in_chat(
+            transport, plan["chat_id"], file_name=plan["file"]["name"])
+        if found:
+            return _duplicate(found, f"Файл «{plan['file']['name']}»")
+        return b24_chat.file_upload(transport, task, path, message, dry_run=False,
+                                    disk_file_id=disk_file_id)
+    except BitrixError as exc:
+        return _err_dict(exc)
 
 
 # -- Checklist items ---------------------------------------------------------
@@ -606,16 +794,19 @@ def complete_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
     Args:
         task_id: Numeric task ID.
         item_id: Numeric item ID (from get_checklist).
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
-    base = _require_base()
-    return _checklist_complete(base, str(task_id).strip(), str(item_id).strip())
+    return _guarded_write(task_id, _checklist_complete, str(item_id).strip())
 
 
 @mcp.tool()
 def renew_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
-    """Re-open a completed checklist item (IS_COMPLETE='N')."""
-    base = _require_base()
-    return _checklist_renew(base, str(task_id).strip(), str(item_id).strip())
+    """Re-open a completed checklist item (IS_COMPLETE='N').
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
+    """
+    return _guarded_write(task_id, _checklist_renew, str(item_id).strip())
 
 
 @mcp.tool()
@@ -636,6 +827,8 @@ def add_checklist_item(
         is_important: 'Y' or 'N' (default 'N').
         is_complete: 'Y' or 'N' (default 'N'; useful only when seeding
                      pre-completed items, normally leave 'N').
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
     fields: Dict[str, Any] = {
         "TITLE": title,
@@ -643,8 +836,7 @@ def add_checklist_item(
         "IS_IMPORTANT": is_important,
         "IS_COMPLETE": is_complete,
     }
-    base = _require_base()
-    return _checklist_add(base, str(task_id).strip(), fields)
+    return _guarded_write(task_id, _checklist_add, fields)
 
 
 @mcp.tool()
@@ -669,6 +861,8 @@ def update_checklist_item(
         is_important: 'Y' or 'N'.
         parent_id: Move item to a different parent.
         sort_index: New numeric sort index as string.
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
     """
     fields: Dict[str, Any] = {}
     if title:
@@ -683,17 +877,16 @@ def update_checklist_item(
         fields["SORT_INDEX"] = sort_index
     if not fields:
         return {"error": {"code": "NO_FIELDS", "description": "Nothing to update"}}
-    base = _require_base()
-    return _checklist_update(
-        base, str(task_id).strip(), str(item_id).strip(), fields
-    )
+    return _guarded_write(task_id, _checklist_update, str(item_id).strip(), fields)
 
 
 @mcp.tool()
 def delete_checklist_item(task_id: str, item_id: str) -> Dict[str, Any]:
-    """Delete a checklist item from a task."""
-    base = _require_base()
-    return _checklist_delete(base, str(task_id).strip(), str(item_id).strip())
+    """Delete a checklist item from a task.
+
+    Правило владельца — до записи (чужая или отложенная задача — OWNER_GUARD).
+    """
+    return _guarded_write(task_id, _checklist_delete, str(item_id).strip())
 
 
 # -- Subtree -----------------------------------------------------------------
@@ -766,9 +959,16 @@ def shift_task_dates(
         comment_text: Custom comment, auto-generated if empty.
         comment_on: 'root' | 'all' | 'none' (default: 'root').
         dry_run: Preview only (default: false).
+
+    Правило владельца — до записи, по каждой задаче, которую сдвиг изменит или
+    прокомментирует: хоть одна с другими участниками или отложенная (статус 6)
+    — OWNER_GUARD для всего сдвига (и в сухом прогоне), ни одной записи.
     """
     base = _require_base()
-    rid = str(root_id).strip()
+    try:
+        rid = b24_chat.normalize_task_id(root_id)
+    except BitrixError as exc:
+        return _err_dict(exc)
 
     if not comment_text.strip():
         direction = "вперёд" if months > 0 else "назад"
@@ -809,6 +1009,17 @@ def shift_task_dates(
 
         if changed:
             updates.append((tid, changed, title))
+
+    refused = _refused_targets(base, [tid for tid, _, _ in updates]
+                               + [tid for tid, _ in comment_targets])
+    if refused:
+        return {"error": {
+            "code": "OWNER_GUARD",
+            "description": ("Сдвиг не выполнен, ни одной записи: " + " ".join(refused)
+                            + " Сдвиньте задачи по одной (include_subtree=False) или "
+                            "спросите владельца."),
+            "status": None,
+        }, "root_id": rid, "dry_run": dry_run}
 
     result: Dict[str, Any] = {
         "root_id": rid,
@@ -860,6 +1071,17 @@ def shift_task_dates(
     result["updates_failed"] = failed
     result["comments_ok"] = comments_ok
     return result
+
+
+def _refused_targets(base: str, task_ids: List[str]) -> List[str]:
+    """Отказы правила владельца по задачам, куда сдвиг будет писать (только чтение)."""
+    refused: List[str] = []
+    for tid in dict.fromkeys(task_ids):
+        try:
+            b24_chat.owner_only_guard(_get_task_full(base, tid))
+        except BitrixError as exc:
+            refused.append(redact_webhook(exc.description, _BASE))
+    return refused
 
 
 # -- Search ------------------------------------------------------------------

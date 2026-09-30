@@ -2,12 +2,32 @@
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.parse
 import urllib.error
 import urllib.request
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+# Запись в Б24 не повторяем автоматически: ответ мог потеряться уже после того,
+# как портал всё сделал, и повтор даст дубль (задача, пункт чек-листа, коммент).
+_WRITE_RETRIES = 0
+
+# Входящий вебхук: https://<портал>/rest/<user_id>/<токен>/ — токен и есть секрет.
+_WEBHOOK_TOKEN_RE = re.compile(r"(/rest/\d+/)[^/\s\"'<>?#]+")
+
+
+def redact_webhook(text: object, *secrets: str) -> str:
+    """Вырезать токен вебхука из текста (для сообщений об ошибках и логов).
+
+    Заменяет сегмент после /rest/<id>/ и любые явно переданные секреты на ***.
+    """
+    out = str(text)
+    for secret in secrets:
+        if secret:
+            out = out.replace(secret, "***")
+    return _WEBHOOK_TOKEN_RE.sub(r"\1***", out)
 
 
 class BitrixError(RuntimeError):
@@ -79,12 +99,16 @@ def _http_call_json(
     retries: int = 3,
     retry_backoff_s: float = 1.0,
 ) -> Dict[str, Any]:
-    if data is None:
-        req = urllib.request.Request(url, method="GET")
-    else:
-        encoded = urllib.parse.urlencode(_flatten_params(data)).encode("utf-8")
-        req = urllib.request.Request(url, data=encoded, method="POST")
-        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    try:
+        if data is None:
+            req = urllib.request.Request(url, method="GET")
+        else:
+            encoded = urllib.parse.urlencode(_flatten_params(data)).encode("utf-8")
+            req = urllib.request.Request(url, data=encoded, method="POST")
+            req.add_header("Content-Type", "application/x-www-form-urlencoded")
+    except ValueError as e:
+        # «unknown url type: '<полный адрес с токеном>'» — токен вырезаем
+        raise ValueError(redact_webhook(e)) from None
 
     last_err: Optional[BaseException] = None
     for attempt in range(retries + 1):
@@ -113,7 +137,10 @@ def _http_call_json(
     try:
         parsed: Dict[str, Any] = json.loads(body)
     except json.JSONDecodeError:
-        raise RuntimeError(f"Non-JSON response from {url}: {body[:300]}")
+        # В url — токен вебхука: в текст ошибки он попадать не должен.
+        raise RuntimeError(
+            f"Non-JSON response from {redact_webhook(url)}: {redact_webhook(body[:300])}"
+        ) from None
 
     # Bitrix24 style: {"result":..., "error":..., "error_description":...}
     if "error" in parsed and parsed["error"]:
@@ -225,7 +252,7 @@ def _get_task_full(base: str, task_id: str) -> Dict[str, Any]:
 def _create_task(base: str, fields: Dict[str, Any]) -> Dict[str, Any]:
     """Create a new task using tasks.task.add method."""
     url = f"{base}/tasks.task.add.json"
-    parsed = _http_call_json(url, {"fields": fields})
+    parsed = _http_call_json(url, {"fields": fields}, retries=_WRITE_RETRIES)
     result = parsed.get("result")
     if isinstance(result, dict):
         maybe_task = result.get("task")
@@ -239,7 +266,7 @@ def _create_task(base: str, fields: Dict[str, Any]) -> Dict[str, Any]:
 def _update_task(base: str, task_id: str, fields: Dict[str, Any]) -> Dict[str, Any]:
     """Update an existing task using tasks.task.update method."""
     url = f"{base}/tasks.task.update.json"
-    parsed = _http_call_json(url, {"taskId": task_id, "fields": fields})
+    parsed = _http_call_json(url, {"taskId": task_id, "fields": fields}, retries=_WRITE_RETRIES)
     result = parsed.get("result")
     if isinstance(result, dict):
         # Some variants may return updated task object
@@ -262,7 +289,7 @@ def _task_action(base: str, action: str, task_id: str, **extra: Any) -> Dict[str
     url = f"{base}/tasks.task.{action}.json"
     payload: Dict[str, Any] = {"taskId": task_id}
     payload.update(extra)
-    parsed = _http_call_json(url, payload)
+    parsed = _http_call_json(url, payload, retries=_WRITE_RETRIES)
     result = parsed.get("result")
     if isinstance(result, dict):
         return result
@@ -398,13 +425,17 @@ def _checklist_get_list(base: str, task_id: str) -> List[Dict[str, Any]]:
 
 def _checklist_complete(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
     url = f"{base}/task.checklistitem.complete.json"
-    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "ITEMID": item_id}, retries=_WRITE_RETRIES
+    )
     return {"result": parsed.get("result")}
 
 
 def _checklist_renew(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
     url = f"{base}/task.checklistitem.renew.json"
-    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "ITEMID": item_id}, retries=_WRITE_RETRIES
+    )
     return {"result": parsed.get("result")}
 
 
@@ -415,7 +446,9 @@ def _checklist_add(base: str, task_id: str, fields: Dict[str, Any]) -> Dict[str,
     SORT_INDEX (int), IS_IMPORTANT ('Y'|'N'), IS_COMPLETE ('Y'|'N').
     """
     url = f"{base}/task.checklistitem.add.json"
-    parsed = _http_call_json(url, {"TASKID": task_id, "FIELDS": fields})
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "FIELDS": fields}, retries=_WRITE_RETRIES
+    )
     return {"result": parsed.get("result")}
 
 
@@ -424,14 +457,18 @@ def _checklist_update(
 ) -> Dict[str, Any]:
     url = f"{base}/task.checklistitem.update.json"
     parsed = _http_call_json(
-        url, {"TASKID": task_id, "ITEMID": item_id, "FIELDS": fields}
+        url,
+        {"TASKID": task_id, "ITEMID": item_id, "FIELDS": fields},
+        retries=_WRITE_RETRIES,
     )
     return {"result": parsed.get("result")}
 
 
 def _checklist_delete(base: str, task_id: str, item_id: str) -> Dict[str, Any]:
     url = f"{base}/task.checklistitem.delete.json"
-    parsed = _http_call_json(url, {"TASKID": task_id, "ITEMID": item_id})
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "ITEMID": item_id}, retries=_WRITE_RETRIES
+    )
     return {"result": parsed.get("result")}
 
 

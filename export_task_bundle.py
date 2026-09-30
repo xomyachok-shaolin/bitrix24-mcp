@@ -6,7 +6,7 @@ to make offline analysis easier when an existing JSON export is incomplete.
 
 Examples:
   /path/to/.venv/bin/python export_task_bundle.py --task-id 781
-  /path/to/.venv/bin/python export_task_bundle.py --task-id 781 --recursive --out alga_pro_781.json
+  /path/to/.venv/bin/python export_task_bundle.py --task-id 781 --recursive --out task_781.json
 
 Env:
   B24_WEBHOOK_BASE  Incoming webhook base URL.

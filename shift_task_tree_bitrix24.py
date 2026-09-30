@@ -50,7 +50,10 @@ def _add_task_comment(base: str, task_id: str, message: str) -> int:
     while commenting is often allowed for participants.
     """
     url = f"{base}/task.commentitem.add.json"
-    parsed = _http_call_json(url, {"TASKID": task_id, "FIELDS": {"POST_MESSAGE": message}})
+    # Запись — без автоповтора: потерянный ответ + повтор = дубль комментария.
+    parsed = _http_call_json(
+        url, {"TASKID": task_id, "FIELDS": {"POST_MESSAGE": message}}, retries=0
+    )
     result = parsed.get("result")
     try:
         return int(result)
