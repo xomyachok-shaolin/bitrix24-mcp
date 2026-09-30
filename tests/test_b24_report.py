@@ -129,8 +129,8 @@ class TestSpec:
     def test_message_lists_figures_and_notes(self):
         spec = spec_mod.load_spec(EXAMPLE)
         message = spec_mod.compose_message(spec, spec["figures"])
-        assert message.startswith("[B]Стенд ОКР: итоги недели 39[/B] · 29.09.2026")
-        assert "[B]Рисунки[/B] выше, 5 шт.:\n1. Прогоны по дням" in message
+        assert message.startswith("[B]Стенд ОКР: итоги недели 39[/B]\n")
+        assert "Ниже картинок: 5." in message and "Прогоны по дням" not in message
         assert "• Следующий шаг: прогон на ночной сцене (задача №5103)." in message
         assert "[TABLE]" not in message and "[LIST]" not in message
 
@@ -219,8 +219,8 @@ class TestBuildExample:
         displays = {i["DISPLAY"] for b in attach["BLOCKS"] if "GRID" in b for i in b["GRID"]}
         assert displays <= {"ROW", "LINE"}
         assert manifest["deliveries"] == {}
-        assert manifest["figures"][0]["caption"] == (
-            "[B]Стенд ОКР: итоги недели 39[/B] · рис. 1/5: Прогоны по дням")
+        assert manifest["figures"][0]["caption"].startswith("[B]Прогоны по дням[/B]")
+        assert "рис. 1/5" not in manifest["figures"][0]["caption"]
 
 
 # -- План и отправка ------------------------------------------------------------------
@@ -243,13 +243,13 @@ class TestPost:
         portal = FakePortal()
         code, lines = _send(report_dir, portal)
         assert code == b24_report.EXIT_OK, lines
-        assert portal.writes() == ["im.v2.File.upload"] * 5 + ["im.message.add"]
+        assert portal.writes() == ["im.message.add"] + ["im.v2.File.upload"] * 5
         items = _items(report_dir)
         assert len(items) == 6
         assert all(s["status"] == "sent" and s["verified"] is True for s in items.values())
         message = (report_dir / b24_report.MESSAGE_FILE).read_text(encoding="utf-8")
-        assert portal.messages[-1]["text"] == message
-        assert portal.messages[0]["text"].startswith("[B]Стенд ОКР: итоги недели 39[/B] · рис. 1/5")
+        assert portal.messages[0]["text"] == message, "текст идёт первым"
+        assert portal.messages[1]["text"].startswith("[B]Прогоны по дням[/B]")
 
     def test_second_send_does_not_duplicate(self, report_dir):
         portal = FakePortal()
@@ -259,19 +259,32 @@ class TestPost:
         assert len(portal.writes()) == 6
         assert sum("уже отправлено" in line for line in lines) == 6
 
-    def test_failed_message_resumes_without_reuploading(self, report_dir):
+    def test_failed_message_stops_before_pictures_then_resumes(self, report_dir):
         portal = FakePortal()
         portal.fail["im.message.add"] = [BitrixError("ACCESS_ERROR", "нет прав")]
         code, _ = _send(report_dir, portal)
         assert code == b24_report.EXIT_INCOMPLETE
-        items = _items(report_dir)
-        assert items["message"]["status"] == "failed"
-        assert [s["status"] for k, s in items.items() if k != "message"] == ["sent"] * 5
+        assert list(_items(report_dir)) == ["message"], "картинки без текста не уходят"
+        assert _items(report_dir)["message"]["status"] == "failed"
+        assert portal.writes("im.v2.File.upload") == []
         code, _ = _send(report_dir, portal)
         assert code == b24_report.EXIT_OK
-        assert len(portal.writes("im.v2.File.upload")) == 5, "картинки не грузятся повторно"
+        assert len(portal.writes("im.v2.File.upload")) == 5
         message = (report_dir / b24_report.MESSAGE_FILE).read_text(encoding="utf-8")
         assert [m["text"] for m in portal.messages].count(message) == 1
+
+    def test_failed_picture_resumes_without_reposting_text(self, report_dir):
+        portal = FakePortal()
+        portal.fail["im.v2.File.upload"] = [None, None, BitrixError("UPLOAD_FAILED", "сбой")]
+        code, _ = _send(report_dir, portal)
+        assert code == b24_report.EXIT_INCOMPLETE
+        statuses = [s["status"] for s in _items(report_dir).values()]
+        assert statuses == ["sent", "sent", "sent", "failed"], "текст и две картинки ушли, третья упала"
+        code, _ = _send(report_dir, portal)
+        assert code == b24_report.EXIT_OK
+        message = (report_dir / b24_report.MESSAGE_FILE).read_text(encoding="utf-8")
+        assert [m["text"] for m in portal.messages].count(message) == 1, "текст второй раз не шлём"
+        assert sum(1 for m in portal.messages if m["params"].get("FILE_ID")) == 5
 
     def test_lost_message_response_is_found_in_chat(self, report_dir):
         portal = FakePortal()
@@ -303,13 +316,14 @@ class TestPost:
         portal = FakePortal(v2=False)
         portal.fail["im.disk.file.commit"] = [BitrixError("ACCESS_ERROR", "нет прав")]
         assert _send(report_dir, portal)[0] == b24_report.EXIT_INCOMPLETE
-        first = _items(report_dir)[next(iter(_items(report_dir)))]
+        key = f"figure:{b24_report.load_manifest(report_dir)['figures'][0]['id']}"
+        first = _items(report_dir)[key]
         assert first["status"] == "partial" and first["disk_file_id"]
         assert _send(report_dir, portal)[0] == b24_report.EXIT_OK
         assert len(portal.writes("disk.folder.uploadFile")) == 5, "файл не грузится дважды"
         assert len(portal.messages) == 6
         assert [m for m, _ in portal.calls].count("disk.file.get") == 1, "ID проверен до commit"
-        resumed = _items(report_dir)[next(iter(_items(report_dir)))]
+        resumed = _items(report_dir)[key]
         assert resumed["disk_file_id"] == first["disk_file_id"]
         assert "resume_refused" not in resumed
 
@@ -488,7 +502,7 @@ class TestPostWithPermission:
         portal = FakePortal(shared_task())
         code, lines = _post(report_dir, portal, SHARED_TASK_ID, "--send", *ALLOW)
         assert code == b24_report.EXIT_OK, lines
-        assert portal.writes() == ["im.v2.File.upload"] * 5 + ["im.message.add"]
+        assert portal.writes() == ["im.message.add"] + ["im.v2.File.upload"] * 5
         delivery = b24_report.load_manifest(report_dir)["deliveries"][SHARED_TASK_ID]
         [grant] = delivery["permissions"]
         assert {key: grant[key] for key in GRANT_5101} == GRANT_5101
@@ -664,14 +678,14 @@ class TestBuildErrors:
 
 
 class DriftingPortal(FakePortal):
-    """После каждой загрузки картинки задача меняется (ревью P9)."""
+    """После первой записи в чат (текст отчёта уходит первым) задача меняется (ревью P9)."""
 
     def __init__(self, task, change):
         super().__init__(task)
         self.change = change
 
-    def _im_v2_File_upload(self, params):
-        result = super()._im_v2_File_upload(params)
+    def _im_message_add(self, params):
+        result = super()._im_message_add(params)
         self.task = {**self.task, **self.change}
         return result
 
@@ -684,14 +698,14 @@ class TestRecheckDuringSend:
         portal = DriftingPortal(shared_task(), {"auditors": ["23", "40", "55"]})
         code, _ = _post(report_dir, portal, SHARED_TASK_ID, "--send", *ALLOW)
         assert code == b24_report.EXIT_REFUSED
-        assert portal.writes() == ["im.v2.File.upload"], "после смены состава — ни одной записи"
+        assert portal.writes() == ["im.message.add"], "после смены состава — ни одной записи"
         assert "лишние: 55" in capsys.readouterr().err
         items = b24_report.load_manifest(report_dir)["deliveries"][SHARED_TASK_ID]["items"]
-        assert [state["status"] for state in items.values()] == ["sent"]
+        assert [state["status"] for state in items.values()] == ["sent"]  # только текст
         portal.change, portal.task = {}, shared_task()  # состав вернули
         assert _post(report_dir, portal, SHARED_TASK_ID, "--send", *ALLOW)[0] == \
             b24_report.EXIT_OK
-        assert portal.writes() == ["im.v2.File.upload"] * 5 + ["im.message.add"]
+        assert portal.writes() == ["im.message.add"] + ["im.v2.File.upload"] * 5
 
     @pytest.mark.parametrize("change", [{"auditors": ["23"]}, {"status": "6"},
                                         {"responsibleId": "24"}],
@@ -699,7 +713,7 @@ class TestRecheckDuringSend:
     def test_owner_task_changed_mid_send_stops_it(self, report_dir, change):
         portal = DriftingPortal(owner_task(), change)
         assert _send(report_dir, portal)[0] == b24_report.EXIT_REFUSED
-        assert portal.writes() == ["im.v2.File.upload"]
+        assert portal.writes() == ["im.message.add"]
 
     def test_task_is_read_before_every_item(self, report_dir):
         portal = FakePortal()
@@ -710,7 +724,7 @@ class TestRecheckDuringSend:
     def test_chat_changed_mid_send_stops_it(self, report_dir, capsys):
         portal = DriftingPortal(owner_task(), {"chatId": CHAT_ID + 1})
         assert _send(report_dir, portal)[0] == b24_report.EXIT_ERROR
-        assert portal.writes() == ["im.v2.File.upload"]
+        assert portal.writes() == ["im.message.add"]
         assert "сменился чат посреди отправки" in capsys.readouterr().err
 
 
@@ -743,7 +757,7 @@ class TestForgedJournal:
         code, lines = _post(report_dir, portal, task_id, *extra)
         assert code == b24_report.EXIT_OK, lines
         assert all(424242 not in m["params"].get("FILE_ID", []) for m in portal.messages)
-        assert portal.writes() == ["im.v2.File.upload"] * 5 + ["im.message.add"]
+        assert portal.writes() == ["im.message.add"] + ["im.v2.File.upload"] * 5
         items = b24_report.load_manifest(report_dir)["deliveries"][task_id]["items"]
         state = items[f"figure:{figure['id']}"]
         assert state["status"] == "sent" and state["disk_file_id"] != 424242

@@ -218,19 +218,19 @@ def report_date(spec: Mapping[str, Any]) -> str:
 # -- Текст сообщения и вложение ------------------------------------------------
 
 
-def figure_caption(title: str, number: int, total: int, fig: Mapping[str, Any]) -> str:
-    """Подпись к картинке в чате (сообщение при загрузке файла)."""
-    text = f"[B]{title}[/B] · рис. {number}/{total}: {fig['title']}"
+def figure_caption(fig: Mapping[str, Any]) -> str:
+    """Подпись к картинке в чате (сообщение при загрузке файла): заголовок и фраза, без служебной нумерации."""
+    text = f"[B]{fig['title']}[/B]"
     return f"{text}\n{fig['caption']}" if fig.get("caption") else text
 
 
 def compose_message(spec: Mapping[str, Any], figures: Sequence[Mapping[str, Any]]) -> str:
-    lines = [f"[B]{spec['title']}[/B] · {report_date(spec)}"]
+    """Текст идёт первым, картинки ниже; дату не дублируем: она в названии отчёта или в самом сообщении."""
+    lines = [f"[B]{spec['title']}[/B]"]
     if spec.get("summary"):
         lines += ["", str(spec["summary"]).strip()]
     if figures:
-        lines += ["", f"[B]Рисунки[/B] выше, {len(figures)} шт.:"]
-        lines += [f"{n}. {fig['title']}" for n, fig in enumerate(figures, 1)]
+        lines += ["", f"Ниже картинок: {len(figures)}."]
     if spec.get("notes"):
         lines += ["", "[B]Заметки[/B]"] + [f"• {note}" for note in spec["notes"]]
     return "\n".join(lines)

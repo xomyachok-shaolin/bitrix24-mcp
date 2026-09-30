@@ -205,9 +205,8 @@ def _build_here(spec_path: Path, out_dir: Path, force: bool) -> dict[str, Any]:
     _prepare_out_dir(out_dir, force)
     figures = _render_figures(spec, spec_path.parent, out_dir)
     report_id = _report_id(spec, figures)
-    total = len(figures)
     figures = [{**fig, "upload_name": f"{report_id}-{Path(fig['file']).name}",
-                "caption": figure_caption(spec["title"], n, total, spec["figures"][n - 1])}
+                "caption": figure_caption(spec["figures"][n - 1])}
                for n, fig in enumerate(figures, 1)]
     outputs = _write_outputs(out_dir, compose_message(spec, figures), compose_attach(spec))
     manifest = {"format": FORMAT, "report_id": report_id, "title": spec["title"],
@@ -274,7 +273,8 @@ class PostContext:
 def plan_items(manifest: Mapping[str, Any]) -> list[Item]:
     figures = [Item(f"figure:{fig['id']}", "figure", f"рис. {n} «{fig['title']}»", fig)
                for n, fig in enumerate(manifest["figures"], 1)]
-    return [*figures, Item("message", "message", "сообщение (текст + вложение)")]
+    # Текст первым, картинки за ним: читатель идёт сверху вниз и сначала должен увидеть, о чём речь.
+    return [Item("message", "message", "сообщение (текст + вложение)"), *figures]
 
 
 def _check_integrity(report_dir: Path, manifest: Mapping[str, Any]) -> tuple[str, Any]:
