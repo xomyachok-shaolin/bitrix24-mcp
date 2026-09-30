@@ -466,18 +466,36 @@ def _deliver(ctx: PostContext, manifest: dict, emit: Emit) -> tuple[dict, int]:
     return manifest, EXIT_OK
 
 
+def _bump_text(manifest: Mapping[str, Any]) -> str:
+    return f"Отчёт «{manifest['title']}» в чате задачи ({len(manifest['figures'])} рис.)."
+
+
+def _check_bump(transport: b24_chat.Transport, task: Mapping[str, Any], task_id: str,
+                manifest: Mapping[str, Any], today: Date | str, report_dir: Path) -> None:
+    """Блок описания — сухим прогоном ДО первой записи в чат: отказ после отправки оставил бы
+    отчёт в чате без блока (STRAY_BLOCK, BLOCK_DUPLICATED видны уже по задаче с шага 0)."""
+    try:
+        b24_chat.description_block_update(transport, task, today, _bump_text(manifest),
+                                          snapshot_dir=report_dir / SNAPSHOTS_DIR, dry_run=True)
+    except BitrixError as exc:
+        raise ReportError(f"описание задачи №{task_id}: {exc.code}: {exc.description} Отчёт в "
+                          "чат не отправлен: наведите порядок в описании или отправьте без "
+                          "--bump.") from None
+
+
 def _bump(ctx: PostContext, manifest: dict, today: Date | str, emit: Emit) -> tuple[dict, int]:
-    text = f"Отчёт «{manifest['title']}» в чате задачи ({len(manifest['figures'])} рис.)."
     try:
         result = b24_chat.description_block_update(
-            ctx.transport, ctx.task, today, text,
+            ctx.transport, ctx.task, today, _bump_text(manifest),
             snapshot_dir=ctx.report_dir / SNAPSHOTS_DIR, dry_run=False)
         state, code = {"status": SENT, "snapshot": result.get("snapshot"), "at": _now()}, EXIT_OK
-        emit("  описание: блок «— Последнее обновление —» обновлён и сверен")
+        emit("  описание: блок «- Последнее обновление -» обновлён и сверен")
     except BitrixError as exc:
         state = {"status": FAILED, "error": f"{exc.code}: {exc.description}", "at": _now()}
         code = EXIT_INCOMPLETE
         emit(f"  описание: {state['error']}")
+        emit("  Отчёт в чате отправлен и сверен; блок в описании не записан. Повторный post --send "
+             "--bump допишет только блок.")
     delivery = {**_delivery(manifest, ctx.task_id), "bump": state}
     return {**manifest, "deliveries": {**manifest["deliveries"], ctx.task_id: delivery}}, code
 
@@ -576,6 +594,8 @@ def _send_locked(
     if known_chat and int(known_chat) != chat_id:
         raise ReportError(f"у задачи №{task_id} сменился чат ({known_chat} → {chat_id}) — "
                           "журнал отправки не подходит, проверьте вручную")
+    if bump:
+        _check_bump(transport, task, task_id, manifest, today or Date.today(), report_dir)
     ctx = PostContext(report_dir, transport, task, task_id, chat_id, message, attach, allowed)
     manifest = _announce_guard(ctx, _with_state(manifest, task_id, chat_id, None, None), roles,
                                grant, emit)
@@ -643,7 +663,7 @@ def print_plan(
                  "перед повтором — поиск в чате")
     emit(f"{number + 1}. im.dialog.messages.get: сверка, что всё видно в чате")
     if bump:
-        emit(f"{number + 2}. tasks.task.update: блок «— Последнее обновление ДД.ММ.ГГГГ —» "
+        emit(f"{number + 2}. tasks.task.update: блок «- Последнее обновление ДД.ММ.ГГГГ -» "
              "в конце описания (снимок → запись → сверка прежнего текста)")
     emit(f"Отправить: {Path(sys.executable).name} b24_report.py post {report_dir} "
          f"--task {task_id} --send{_send_flags(bump, allowed)}")
@@ -689,7 +709,7 @@ def _parser() -> argparse.ArgumentParser:
     post.add_argument("--task", required=True, help="номер задачи")
     post.add_argument("--send", action="store_true", help="ЗАПИСАТЬ (иначе только план)")
     post.add_argument("--bump", action="store_true",
-                      help="после отправки обновить блок «— Последнее обновление —» в описании")
+                      help="после отправки обновить блок «- Последнее обновление -» в описании")
     post.add_argument("--date", help="дата блока для --bump (ДД.ММ.ГГГГ, по умолчанию сегодня)")
     post.add_argument(ALLOW_FLAG, dest="allow_participants", type=_allowed_arg,
                       default=b24_chat.NO_PERMISSION, metavar="ID,ID,…",

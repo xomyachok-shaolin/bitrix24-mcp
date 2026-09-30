@@ -1242,3 +1242,78 @@ class TestNoLongDashes:
     def test_old_description_text_with_dashes_is_left_alone(self):
         plan = b24_chat.compose_description("Цель — старая.", "30.09.2026", "Новое")
         assert plan.new_description.startswith("Цель — старая.")
+
+
+class TestLegacyWrappedBlock:
+    """Прежние блоки в обёртке [b]…[/b] узнаются и заменяются, а не остаются вторым блоком."""
+
+    @pytest.mark.parametrize("header", ["[b]— Последнее обновление 02.09.2026 —[/b]",
+                                        "[B]- Последнее обновление 02.09.2026 -[/B]"])
+    def test_wrapped_header_is_replaced(self, header):
+        old = f"Цель.\n\n{header}\nсм. комментарий в форуме"
+        plan = b24_chat.compose_description(old, "30.09.2026", "Новое")
+        assert plan.old_block == f"{header}\nсм. комментарий в форуме"
+        assert plan.new_description == "Цель.\n\n- Последнее обновление 30.09.2026 -\nНовое"
+        assert plan.new_description.count("Последнее обновление") == 1
+
+
+class TestStrayBlockHeader:
+    """Отметка прежнего блока с текстом в той же строке: блоком не узнаётся,
+    новый блок стал бы второй отметкой."""
+
+    STRAY = "[b]— Последнее обновление 12.09.2026 —[/b] итог работ в чате задачи (сообщение 1)."
+
+    @pytest.mark.parametrize("description", [
+        f"Цель.\n\n{STRAY}",
+        f"Цель.\n\n{STRAY}\n\n- Последнее обновление 30.09.2026 -\nНовое",
+        "Цель.\nПоследнее обновление 01.09.2026: см. чат",
+        "Цель.\nПоследнее обновление 01.09.2026",
+        # [b] строкой выше: не заголовок (иначе [b] остался бы незакрытым), значит отметка без блока
+        "Статус:\n[b]Итоги\n— Последнее обновление 02.09.2026 —[/b]\nтекст",
+    ])
+    def test_is_refused(self, description):
+        with pytest.raises(b24_chat.ChatError) as exc:
+            b24_chat.compose_description(description, "30.09.2026", "Новое")
+        assert exc.value.code == "STRAY_BLOCK"
+        assert "Последнее обновление" in exc.value.description
+
+    def test_refused_before_any_write(self, tmp_path):
+        portal = FakePortal(owner_task(description=f"Цель.\n\n{self.STRAY}"))
+        with pytest.raises(b24_chat.ChatError, match="второй отметкой"):
+            b24_chat.description_block_update(portal, portal.task, "30.09.2026", "Новое",
+                                              snapshot_dir=tmp_path, dry_run=False)
+        assert portal.writes() == []
+
+    @pytest.mark.parametrize("description", [
+        "Цель. См. «Последнее обновление» ниже, дата 12.09.2026.",
+        "[b]Итог работ на 12.09.2026:[/b] в чате задачи (сообщение 1).",
+        "Цель: откатить.\nПоследнее обновление 15.08.2026 сломало экспорт отчётов.",
+        "Цель.\n- Последнее обновление 15.08.2026 прошивки сломало загрузку",
+    ])
+    def test_prose_is_not_refused(self, description):
+        plan = b24_chat.compose_description(description, "30.09.2026", "Новое")
+        assert plan.new_description == (f"{description}\n\n"
+                                        "- Последнее обновление 30.09.2026 -\nНовое")
+
+
+class TestBlockTextAndLegacyEdges:
+    def test_wrapped_header_in_middle_plus_block_is_duplicate(self):
+        text = ("Цель.\n\n[b]— Последнее обновление 02.09.2026 —[/b]\nстарое\n\n"
+                "- Последнее обновление 30.09.2026 -\nновое")
+        with pytest.raises(b24_chat.ChatError) as exc:
+            b24_chat.compose_description(text, "30.09.2026", "x")
+        assert exc.value.code == "BLOCK_DUPLICATED"
+
+    @pytest.mark.parametrize("text", [
+        "[b]- Последнее обновление 01.01.2026 -[/b]",
+        "итог\r\n- Последнее обновление 01.01.2026 -\r\nещё",
+        "итог\r- Последнее обновление 01.01.2026 -\rещё",
+    ])
+    def test_header_inside_block_text_is_refused(self, text):
+        with pytest.raises(b24_chat.ChatError, match="не должен содержать"):
+            b24_chat.compose_description("Цель.", "30.09.2026", text)
+
+    def test_block_text_line_endings_are_normalized(self):
+        plan = b24_chat.compose_description("Цель.", "30.09.2026", "а\r\nб  \r\nв")
+        assert plan.new_description == "Цель.\n\n- Последнее обновление 30.09.2026 -\nа\nб\nв"
+

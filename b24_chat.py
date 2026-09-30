@@ -10,7 +10,7 @@ tasks.task.get. Подтверждение записи — только чте�
 Единая точка входа; реализация разложена по модулям:
   b24_transport   — JsonTransport (чтение с повтором, запись без), ошибки, вебхук;
   b24_guard       — owner_only_guard («только 41», не статус 6), task_chat_id;
-  b24_description — description_block_update (блок «— Последнее обновление —»);
+  b24_description — description_block_update (блок «- Последнее обновление -»);
   b24_chat        — chat_read / chat_post / file_upload / verify_posted.
 
 Все функции записи по умолчанию dry_run=True: возвращают, что БЫЛО БЫ

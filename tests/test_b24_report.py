@@ -334,6 +334,34 @@ class TestPost:
         bump = b24_report.load_manifest(report_dir)["deliveries"][TASK]["bump"]
         assert bump["status"] == "sent"
 
+    def test_bump_refusal_is_known_before_any_chat_write(self, report_dir, capsys):
+        stray = "Цель.\n\n[b]— Последнее обновление 12.09.2026 —[/b] итог работ в чате задачи."
+        portal = FakePortal(owner_task(description=stray))
+        code, _ = _send(report_dir, portal, "--bump", "--date", "30.09.2026")
+        assert code == b24_report.EXIT_ERROR
+        assert portal.writes() == []
+        err = capsys.readouterr().err
+        assert "STRAY_BLOCK" in err and "не отправлен" in err
+        assert not (report_dir / b24_report.SNAPSHOTS_DIR).exists()
+        assert TASK not in b24_report.load_manifest(report_dir).get("deliveries", {})
+        assert portal.task["description"] == stray
+
+    def test_bump_failure_after_send_is_journaled_and_resumed(self, report_dir):
+        portal = FakePortal(owner_task(description="Цель работ."))
+        portal.fail["tasks.task.update"] = [BitrixError("ACCESS_ERROR", "нет прав")]
+        code, lines = _send(report_dir, portal, "--bump", "--date", "30.09.2026")
+        assert code == b24_report.EXIT_INCOMPLETE
+        bump = b24_report.load_manifest(report_dir)["deliveries"][TASK]["bump"]
+        assert bump["status"] == "failed" and "ACCESS_ERROR" in bump["error"]
+        assert any("Отчёт в чате отправлен и сверен" in line for line in lines)
+        assert portal.task["description"] == "Цель работ."
+        code, _ = _send(report_dir, portal, "--bump", "--date", "30.09.2026")
+        assert code == b24_report.EXIT_OK
+        assert portal.writes().count("im.message.add") == 1
+        assert portal.task["description"].endswith(
+            "- Последнее обновление 30.09.2026 -\n"
+            "Отчёт «Стенд ОКР: итоги недели 39» в чате задачи (5 рис.).")
+
     def test_modified_figure_blocks_posting(self, report_dir, capsys):
         figure = next((report_dir / b24_report.FIGURES_DIR).iterdir())
         figure.write_bytes(figure.read_bytes() + b"\x00")

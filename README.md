@@ -243,7 +243,7 @@ b24_chat.file_upload(transport, task, "figures/01.png", "Рис. 1", dry_run=Fal
 b24_chat.file_upload(transport, task, "report/figures/01.png", "Рис. 1", dry_run=False,
                      allowed_participants="23,24,40", within="report")
 b24_chat.chat_read(transport, b24_chat.task_chat_id(task), limit=20)
-b24_chat.description_block_update(transport, task, "29.09.2026", "Отчёт — в чате",
+b24_chat.description_block_update(transport, task, "29.09.2026", "Отчёт в чате",
                                   snapshot_dir="snapshots", dry_run=False)
 ```
 
@@ -264,7 +264,7 @@ b24_chat.description_block_update(transport, task, "29.09.2026", "Отчёт —
 .venv/bin/python b24_report.py post /tmp/report-39 --task 1234 --send
 # задача с другими участниками — только по записи владельца в grants.json
 .venv/bin/python b24_report.py post /tmp/report-39 --task 1234 --send --allow-participants 23,24,40
-# то же + блок «— Последнее обновление ДД.ММ.ГГГГ —» в описании (задача «всплывёт»)
+# то же + блок «- Последнее обновление ДД.ММ.ГГГГ -» в описании (задача «всплывёт»)
 .venv/bin/python b24_report.py post /tmp/report-39 --task 1234 --send --bump
 ```
 
@@ -406,7 +406,7 @@ b24_tasks.py                 — обёртка над Bitrix24 REST API + Bitri
 b24_chat.py                  — чат задачи: единая точка входа (см. «Отчёты в чат задачи»)
 b24_transport.py             — JSON-транспорт (чтение с повтором, запись без), ошибки, вебхук
 b24_guard.py                 — правило «только 41, не статус 6», разрешения grants.json, chatId
-b24_description.py           — блок «— Последнее обновление ДД.ММ.ГГГГ —» в описании
+b24_description.py           — блок «- Последнее обновление ДД.ММ.ГГГГ -» в описании
 b24_report.py                — CLI отчётов: build / post
 b24_report_spec.py           — спецификация отчёта → текст (BBCode) и ATTACH (GRID)
 b24_report_render.py         — картинки: matplotlib, graphviz, скриншоты
